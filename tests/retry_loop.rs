@@ -152,3 +152,39 @@ async fn total_timeout_covers_all_attempts() {
     let arm = arm_over(t.clone(), |b| b.total_timeout(Duration::from_secs(2)));
     assert!(matches!(arm.send(request()).await, Err(Error::Deadline)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn final_attempt_retains_pause_for_subsequent_calls() {
+    let t = Arc::new(Scripted::new(vec![resp_retry_after(429, 5), resp(200)]));
+    let arm = arm_over(t.clone(), |b| b.max_attempts(1));
+    let start = Instant::now();
+    match arm.send(request()).await {
+        Err(Error::Exhausted { attempts: 1, last }) => {
+            assert_eq!(last.as_ref().as_ref().unwrap().status, 429);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(t.calls.load(Ordering::SeqCst), 1);
+    arm.clone().send(request()).await.unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(5));
+    assert_eq!(t.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_attempt_retains_pause_with_a_budget() {
+    let t = Arc::new(Scripted::new(vec![resp_retry_after(429, 5), resp(200)]));
+    let arm = arm_over(t.clone(), |b| {
+        b.max_attempts(1)
+            .budget(rustopus::Budget::new(10, Duration::from_secs(60)).unwrap())
+    });
+    let start = Instant::now();
+    assert!(matches!(
+        arm.send(request()).await,
+        Err(Error::Exhausted { attempts: 1, .. })
+    ));
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    arm.send(request()).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    assert_eq!(t.calls.load(Ordering::SeqCst), 2);
+}

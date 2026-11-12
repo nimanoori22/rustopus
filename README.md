@@ -6,6 +6,7 @@ Write your API wrapper once, hand it an `Arm`, and stop re-implementing rate lim
 
 ## Features
 
+- **Optional rolling budgets** for simultaneous minute/hour/day limits, using exact shared histories.
 - **Rate limiting** per API, powered by [`governor`](https://crates.io/crates/governor).
 - **Bounded concurrency** via a fixed number of in-flight slots ("suckers").
 - **Retry with exponential backoff**, with jitter, driven by a `Policy` you can replace per API.
@@ -14,6 +15,14 @@ Write your API wrapper once, hand it an `Arm`, and stop re-implementing rate lim
 - **No background tasks.** `send` runs entirely inside the caller's future. Dropping that future cancels the request, its backoff sleep and its place in the queue.
 - **Testable.** The network sits behind a `Transport` trait, so tests can replay scripted responses without any I/O.
 - **Key-safe tracing.** Spans log host and path only, never the query string.
+
+## Version 0.2.0
+
+Adds independently optional, exact rolling request budgets through `Budget`
+and `ArmBuilder::budget`. Existing builders remain usable without budgets.
+Shared policy pauses now survive the final failed attempt and are rechecked
+while waiting for pacing. Checked admission failures use `Error::Admission`.
+See [CHANGELOG.md](CHANGELOG.md) for release and upgrade notes.
 
 ## Anatomy
 
@@ -29,7 +38,7 @@ Write your API wrapper once, hand it an `Arm`, and stop re-implementing rate lim
 
 ```toml
 [dependencies]
-rustopus = { git = "https://github.com/nimanoori22/rustopus" }
+rustopus = "0.2"
 ```
 
 rustopus re-exports `reqwest` and `governor::Quota`. **Use the re-exported `reqwest`** in wrapper crates so your `Client`, `Request` and `Error` types are the exact same ones rustopus uses:
@@ -75,13 +84,14 @@ tokio::spawn(async move { arm.send(request).await });
 
 ## Configuration
 
-`Arm::builder()` defaults: `StatusPolicy`, 8 suckers, no rate limit, 4 attempts, default `Backoff`, no total deadline.
+`Arm::builder()` defaults: `StatusPolicy`, 8 suckers, no rolling budgets, no rate limit, 4 attempts, default `Backoff`, no total deadline.
 
 | Method                | Meaning                                                                          |
 |-----------------------|----------------------------------------------------------------------------------|
 | `name(..)`            | Label used in tracing spans.                                                     |
 | `per_second(n)`       | Sugar for `rate(Quota::per_second(n))`. Panics if `n == 0`.                      |
 | `rate(quota)`         | Full control, e.g. `Quota::per_second(n).allow_burst(m)`.                        |
+| `budget(budget)`      | Append a validated rolling request budget; all configured budgets apply. |
 | `suckers(n)`          | Max requests in flight at once (minimum 1).                                      |
 | `max_attempts(n)`     | Max attempts per request, including the first (minimum 1).                       |
 | `backoff(b)`          | Delay strategy between retries when the server didn't say.                       |
@@ -98,6 +108,73 @@ use rustopus::Quota;
 
 .rate(Quota::per_second(NonZeroU32::new(2).unwrap()).allow_burst(NonZeroU32::MIN))
 ```
+
+### Optional rolling request budgets
+
+Configure only the limits the API actually has. For 2,000 attempts in a rolling
+hour, with an optional separate minute budget:
+
+```rust
+use rustopus::{Arm, Budget, reqwest};
+use std::time::Duration;
+
+async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    let http = reqwest::Client::new();
+    let api = Arm::builder()
+        .budget(Budget::new(2_000, Duration::from_secs(3_600))?)
+        .budget(Budget::new(100, Duration::from_secs(60))?) // omit if not applicable
+        .build(http.clone());
+
+    let response = api
+        .send(http.get("https://api.example.com/data").build()?)
+        .await?;
+    println!("status {}", response.status);
+    Ok(())
+}
+```
+
+Each `budget` call adds a constraint; no minute, hour or day limit is implied.
+All budgets, existing pacing and shared pauses must permit an attempt before it
+starts. They allow valid bursts; use `rate` separately to spread requests out.
+The windows are rolling, not counters reset at the hour or midnight.
+
+At exhaustion, `send` waits asynchronously until capacity returns. With a
+2,000/hour budget, attempt 2,001 waits until earlier admissions become one hour
+old. `total_timeout` covers this wait and can return `Error::Deadline` instead.
+Waiting does not consume retry attempts or reserve quota. An admitted attempt,
+including a retry or transport failure, remains counted; cancellation after
+admission does not refund uncertain server usage.
+
+Create one arm per shared allowance and clone it into callers. Reusing a
+`Budget` definition in independent arms does not share counters. Histories are
+in memory and do not survive restart or account for other processes/clients
+using the same credential. Save pagination progress in your application.
+
+`Budget::new` rejects zero counts/windows and unrepresentable native history or
+time ranges through `BudgetError`. Building an arm remains infallible. Histories
+grow lazily and retain allocation capacity; there is no additional memory-cap
+setting. Live timestamps are bounded by configured counts, so large quotas or
+many arms need proportionally more memory. On this 64-bit build, example limits
+200/minute + 20,000/hour + 100,000/day used 1,923,200 bytes of live timestamp
+payload and 2,625,536 bytes of queue capacity (16 bytes per timestamp), excluding
+metadata/allocator overhead. These are measured examples, not a process limit.
+
+A reported history-reservation failure produces
+`Error::Admission(AdmissionError::Capacity(_))` without sending or spending any
+quota. Unrepresentable pacing or admission-timer arithmetic produces
+`AdmissionError::TimeOverflow`; the arm fails closed rather than becoming
+unlimited. Runtime time checks can fail after a definition was constructed.
+These local errors are not retried by the HTTP response policy.
+
+### Shared pause correction
+
+A policy-requested pause is now retained even when the current request has
+exhausted its attempt allowance. That request returns its original
+`Error::Exhausted` immediately without another attempt; subsequent admissions on
+its arm observe the pause. This applies with or without budgets. A pause
+introduced during pacing waiting is also rechecked before admission. Already
+admitted/in-flight calls cannot be recalled. Default `StatusPolicy` parsing and
+its 60-second Retry-After cap are unchanged.
 
 ### Backoff
 
@@ -197,6 +274,7 @@ let arm = Arm::builder()
 | `Error::Policy(e)`         | The policy rejected the response (`Decision::Fail`).                       |
 | `Error::Transport(e)`      | A transport failure the policy chose not to retry.                         |
 | `Error::Exhausted { attempts, last }` | Every allowed attempt failed; `last` holds the final result.    |
+| `Error::Admission(e)`     | Local history reservation or checked time/pacing arithmetic failed before dispatch. |
 | `Error::Deadline`          | The total deadline elapsed.                                                |
 | `Error::NotCloneable`      | The request body can't be cloned (e.g. a stream), so it can't be retried. |
 
@@ -242,7 +320,7 @@ Then build the arm with `.build_with(my_fake_transport)`.
 ## Things to know
 
 - **Requests must be cloneable.** Each attempt sends a fresh clone. Any normal GET is fine.
-- **Cancellation is free.** Nothing is spawned, so dropping the `send` future cancels everything it was doing.
+- **Cancellation stops waiting.** Nothing is spawned. Dropping a waiting `send` future reserves nothing; attempts already admitted remain conservatively counted.
 - **Slots are released before backoff sleeps,** and a rate token is never spent while waiting for a slot.
 - **Proxies.** `reqwest::Client::new()` reads `ALL_PROXY`, `HTTPS_PROXY` and friends from the environment. If requests fail instantly with a connect error, check for a stale proxy variable. Build your client with `Client::builder().no_proxy()` if you never want that.
 - **Secrets in errors.** `reqwest::Error` display includes the request URL, query string and all. If your API key travels in the query, strip it with `e.without_url()` when converting to `TransportError`.

@@ -35,9 +35,36 @@
 //! # Ok(()) }
 //! ```
 
+
+//! ## Rolling request budgets
+//!
+//! Budgets are independently optional; clones share counters, independent arms
+//! do not. Every admitted attempt, including retries, consumes every configured
+//! budget. Waiting is asynchronous and covered by `total_timeout`.
+//!
+//! ```no_run
+//! use rustopus::{Arm, Budget, reqwest};
+//! use std::time::Duration;
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let http = reqwest::Client::new();
+//! let api = Arm::builder()
+//!     .budget(Budget::new(2_000, Duration::from_secs(3_600))?)
+//!     .budget(Budget::new(100, Duration::from_secs(60))?)
+//!     .build(http.clone());
+//! let request = http.get("https://api.example.com/data").build()?;
+//! let response = api.send(request).await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Counts use exact rolling windows, not calendar resets or even pacing. History
+//! grows lazily with configured counts; a failed history reservation or checked
+//! time calculation returns [`Error::Admission`]. Dropping a waiting future
+//! reserves nothing; an already admitted attempt is conservatively retained.
+
 mod arm;
 mod backoff;
 mod brain;
+mod budget;
 mod error;
 mod outcome;
 mod policy;
@@ -45,7 +72,8 @@ mod transport;
 
 pub use arm::{Arm, ArmBuilder};
 pub use backoff::Backoff;
-pub use error::{Error, TransportError, TransportErrorKind};
+pub use budget::{Budget, BudgetError};
+pub use error::{AdmissionError, Error, TransportError, TransportErrorKind};
 pub use outcome::Outcome;
 pub use policy::{Decision, HttpStatusError, Policy, StatusPolicy};
 pub use transport::{ReqwestTransport, Transport};

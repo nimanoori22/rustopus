@@ -1,7 +1,7 @@
 //! Two APIs, two arms, two policies, one runtime. Runs offline against mock servers.
 //!
 //!     cargo run --example two_arms
-use rustopus::{Arm, Backoff, Decision, Outcome, Policy, TransportError};
+use rustopus::{Arm, Backoff, Budget, Decision, Outcome, Policy, TransportError};
 use std::time::Duration;
 use tracing_subscriber::{filter::Targets, prelude::*};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -55,6 +55,9 @@ async fn main() {
     let fred = Arm::builder()
         .name("fred")
         .per_second(2)
+        // Example quotas only; configure the limits your provider actually has.
+        .budget(Budget::new(100, Duration::from_secs(60)).expect("valid minute budget"))
+        .budget(Budget::new(2_000, Duration::from_secs(3_600)).expect("valid hour budget"))
         .suckers(4)
         .build(client.clone());
 

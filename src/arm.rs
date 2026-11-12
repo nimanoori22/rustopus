@@ -1,5 +1,6 @@
 use crate::{
     backoff::Backoff,
+    budget::Budget,
     brain::Brain,
     error::{Error, TransportError},
     outcome::Outcome,
@@ -47,6 +48,7 @@ impl Arm<StatusPolicy, ReqwestTransport> {
         ArmBuilder {
             name: "arm".to_owned(),
             quota: None,
+            budgets: Vec::new(),
             suckers: 8,
             backoff: Backoff::default(),
             max_attempts: 4,
@@ -60,6 +62,7 @@ impl Arm<StatusPolicy, ReqwestTransport> {
 pub struct ArmBuilder<P> {
     name: String,
     quota: Option<Quota>,
+    budgets: Vec<Budget>,
     suckers: usize,
     backoff: Backoff,
     max_attempts: u32,
@@ -87,6 +90,13 @@ impl<P> ArmBuilder<P> {
     pub fn per_second(self, n: u32) -> Self {
         let n = NonZeroU32::new(n).expect("per_second(0) would never send anything");
         self.rate(Quota::per_second(n))
+    }
+
+    /// Append an optional rolling budget. All configured budgets must permit
+    /// each attempt, including retries. No hourly or daily budget is implicit.
+    pub fn budget(mut self, budget: Budget) -> Self {
+        self.budgets.push(budget);
+        self
     }
 
     /// How many requests may be in flight at once on this arm (min 1).
@@ -117,6 +127,7 @@ impl<P> ArmBuilder<P> {
         ArmBuilder {
             name: self.name,
             quota: self.quota,
+            budgets: self.budgets,
             suckers: self.suckers,
             backoff: self.backoff,
             max_attempts: self.max_attempts,
@@ -138,7 +149,7 @@ impl<P> ArmBuilder<P> {
                 transport,
                 policy: self.policy,
                 suckers: Semaphore::new(self.suckers),
-                brain: Brain::new(self.quota),
+                brain: Brain::new(self.quota, self.budgets),
                 backoff: self.backoff,
                 max_attempts: self.max_attempts,
                 total_timeout: self.total_timeout,
@@ -185,7 +196,7 @@ impl<P: Policy, T: Transport> Arm<P, T> {
                     .acquire()
                     .await
                     .expect("the semaphore is never closed");
-                inner.brain.wait_for_turn().await;
+                inner.brain.wait_for_turn().await?;
                 inner.transport.send(req).await
             };
 
@@ -195,6 +206,9 @@ impl<P: Policy, T: Transport> Arm<P, T> {
                 Decision::Accept => return result.map_err(Error::Transport),
                 Decision::Fail(e) => return Err(Error::Policy(e)),
                 Decision::Retry { after } => {
+                    if let Some(delay) = after {
+                        inner.brain.pause_for(delay);
+                    }
                     if attempt >= inner.max_attempts {
                         return Err(Error::Exhausted { attempts: attempt, last: Box::new(result) });
                     }
@@ -203,7 +217,6 @@ impl<P: Policy, T: Transport> Arm<P, T> {
                         // Whole arm pauses; the next loop iteration waits it out.
                         Some(d) => {
                             tracing::debug!(attempt, delay = ?d, "server-directed pause");
-                            inner.brain.pause_for(d);
                         }
                         None => {
                             let d = inner.backoff.delay(attempt);
@@ -221,5 +234,87 @@ fn describe(result: &Result<Outcome, TransportError>) -> String {
     match result {
         Ok(o) => format!("status {}", o.status.as_u16()),
         Err(e) => format!("transport error {:?}", e.kind()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AdmissionError, HttpStatusError, Outcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountPolicy(Arc<AtomicUsize>);
+    impl Policy for CountPolicy {
+        type Error = HttpStatusError;
+        fn decide(
+            &self,
+            attempt: u32,
+            result: &Result<Outcome, TransportError>,
+        ) -> Decision<Self::Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            StatusPolicy::new().decide(attempt, result)
+        }
+    }
+    struct CountTransport(Arc<AtomicUsize>);
+    impl Transport for CountTransport {
+        async fn send(&self, _: reqwest::Request) -> Result<Outcome, TransportError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Outcome {
+                status: http::StatusCode::OK,
+                headers: Default::default(),
+                body: Default::default(),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_failure_bypasses_transport_and_policy_then_recovers() {
+        let transports = Arc::new(AtomicUsize::new(0));
+        let policies = Arc::new(AtomicUsize::new(0));
+        let budget = Budget::new(2, Duration::from_secs(60)).unwrap();
+        let arm = Arm::builder()
+            .per_second(1)
+            .budget(budget)
+            .budget(budget)
+            .policy(CountPolicy(policies.clone()))
+            .build_with(CountTransport(transports.clone()));
+        arm.inner.brain.fail_reservation_once(1);
+        let request = || {
+            reqwest::Client::new()
+                .get("http://example.invalid/")
+                .build()
+                .unwrap()
+        };
+        assert!(matches!(
+            arm.send(request()).await,
+            Err(Error::Admission(AdmissionError::Capacity(_)))
+        ));
+        assert_eq!(transports.load(Ordering::SeqCst), 0);
+        assert_eq!(policies.load(Ordering::SeqCst), 0);
+        let start = tokio::time::Instant::now();
+        arm.send(request()).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(transports.load(Ordering::SeqCst), 1);
+        assert_eq!(policies.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_pacing_fails_before_transport_or_policy() {
+        let transports = Arc::new(AtomicUsize::new(0));
+        let policies = Arc::new(AtomicUsize::new(0));
+        let arm = Arm::builder()
+            .rate(Quota::with_period(Duration::MAX).unwrap())
+            .policy(CountPolicy(policies.clone()))
+            .build_with(CountTransport(transports.clone()));
+        let request = reqwest::Client::new()
+            .get("http://example.invalid/")
+            .build()
+            .unwrap();
+        assert!(matches!(
+            arm.send(request).await,
+            Err(Error::Admission(AdmissionError::TimeOverflow))
+        ));
+        assert_eq!(transports.load(Ordering::SeqCst), 0);
+        assert_eq!(policies.load(Ordering::SeqCst), 0);
     }
 }

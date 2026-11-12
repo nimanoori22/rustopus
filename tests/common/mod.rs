@@ -70,3 +70,27 @@ impl Transport for Slow {
         resp(200)
     }
 }
+
+/// Scripted responses with monotonic attempt-start times.
+#[derive(Clone)]
+pub struct Recording {
+    script: std::sync::Arc<Scripted>,
+    times: std::sync::Arc<Mutex<Vec<tokio::time::Instant>>>,
+}
+impl Recording {
+    pub fn new(script: Vec<Result<Outcome, TransportError>>) -> Self {
+        Self {
+            script: std::sync::Arc::new(Scripted::new(script)),
+            times: Default::default(),
+        }
+    }
+    pub fn times(&self) -> Vec<tokio::time::Instant> {
+        self.times.lock().unwrap().clone()
+    }
+}
+impl Transport for Recording {
+    async fn send(&self, request: reqwest::Request) -> Result<Outcome, TransportError> {
+        self.times.lock().unwrap().push(tokio::time::Instant::now());
+        self.script.send(request).await
+    }
+}

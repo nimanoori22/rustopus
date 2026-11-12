@@ -1,11 +1,12 @@
 [package]
 name = "rustopus"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Async HTTP request orchestration: per-API rate limiting, bounded concurrency, and pluggable retry policies."
+description = "Async HTTP orchestration with rolling request budgets, rate limiting, bounded concurrency, and pluggable retry policies."
 repository = "https://github.com/nimanoori22/rustopus"
 readme = "README.md"
+include = ["/src/**", "/tests/**", "/examples/**", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 keywords = ["http", "reqwest", "rate-limit", "retry", "async"]   # max 5, each ≤20 chars
 categories = ["asynchronous", "network-programming"]
 

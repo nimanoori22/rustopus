@@ -60,10 +60,24 @@ impl From<reqwest::Error> for TransportError {
     }
 }
 
+/// A local admission failure. No request is sent and the response policy is not called.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AdmissionError {
+    #[error("cannot reserve rolling-budget history: {0}")]
+    Capacity(#[from] std::collections::TryReserveError),
+    #[error("admission clock or pacing arithmetic exceeds its representable range")]
+    TimeOverflow,
+}
+
 /// Why [`Arm::send`](crate::Arm::send) failed. `E` is the policy's own error type.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error<E> {
+    /// History allocation or checked clock/pacing arithmetic failed before dispatch.
+    #[error(transparent)]
+    Admission(#[from] AdmissionError),
+
     /// The request body can't be cloned (e.g. a stream), so it can't be retried.
     #[error("request cannot be retried: its body is not cloneable")]
     NotCloneable,
