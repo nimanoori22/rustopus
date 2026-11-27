@@ -1,6 +1,6 @@
 use crate::{
     budget::{Budget, History},
-    error::AdmissionError,
+    error::{AdmissionError, TrySendError},
 };
 use governor::{
     Quota, RateLimiter,
@@ -110,8 +110,14 @@ struct State {
     fail_reserve_at: Option<usize>,
 }
 
+enum WaitReason {
+    Pause,
+    Budget,
+    Pacing,
+}
+
 impl State {
-    fn step(&mut self, origin: Instant) -> Result<Option<Instant>, AdmissionError> {
+    fn step(&mut self, origin: Instant) -> Result<Option<(Instant, WaitReason)>, AdmissionError> {
         if matches!(&self.pacing, Pacing::Invalid) {
             return Err(AdmissionError::TimeOverflow);
         }
@@ -120,13 +126,17 @@ impl State {
             .pause
             .as_ref()
             .map_or(Duration::ZERO, |p| p.remaining(now));
+        let mut reason = WaitReason::Pause;
         for h in &mut self.histories {
-            if let Some(wait) = h.delay(now) {
-                delay = delay.max(wait);
+            if let Some(wait) = h.delay(now)
+                && wait > delay
+            {
+                delay = wait;
+                reason = WaitReason::Budget;
             }
         }
         if !delay.is_zero() {
-            return checked_sleep_deadline(now, delay).map(Some);
+            return Ok(Some((checked_sleep_deadline(now, delay)?, reason)));
         }
         for index in 0..self.histories.len() {
             let h = &self.histories[index];
@@ -148,7 +158,7 @@ impl State {
             .pacing
             .check(pacing_now.saturating_duration_since(origin))?
         {
-            return checked_sleep_deadline(pacing_now, wait).map(Some);
+            return Ok(Some((checked_sleep_deadline(pacing_now, wait)?, WaitReason::Pacing)));
         }
         let committed = Instant::now();
         for h in &mut self.histories {
@@ -187,17 +197,26 @@ impl Brain {
         }
     }
 
+    fn step(&self) -> Result<Option<(Instant, WaitReason)>, AdmissionError> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step(self.origin)
+    }
+
     pub(crate) async fn wait_for_turn(&self) -> Result<(), AdmissionError> {
-        loop {
-            let deadline = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .step(self.origin)?;
-            match deadline {
-                None => return Ok(()),
-                Some(deadline) => sleep_until(deadline).await,
-            }
+        while let Some((deadline, _)) = self.step()? {
+            sleep_until(deadline).await;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_turn(&self) -> Result<(), TrySendError> {
+        match self.step()? {
+            None => Ok(()),
+            Some((retry_at, WaitReason::Pause)) => Err(TrySendError::Paused { retry_at }),
+            Some((retry_at, WaitReason::Budget)) => Err(TrySendError::BudgetExhausted { retry_at }),
+            Some((retry_at, WaitReason::Pacing)) => Err(TrySendError::RateLimited { retry_at }),
         }
     }
 

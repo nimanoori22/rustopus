@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 — 2026-11-27
+
+- Add `Arm::try_send_once` for caller-managed retries. It returns typed
+  admission denials immediately and shares all admission limits with `send`.
+
 ## 0.2.0 — 2026-11-12
 
 ### Added

@@ -2,7 +2,7 @@ use crate::{
     backoff::Backoff,
     budget::Budget,
     brain::Brain,
-    error::{Error, TransportError},
+    error::{Error, TransportError, TrySendError},
     outcome::Outcome,
     policy::{Decision, Policy, StatusPolicy},
     transport::{ReqwestTransport, Transport},
@@ -179,6 +179,23 @@ impl<P: Policy, T: Transport> Arm<P, T> {
                 .unwrap_or_else(|_| Err(Error::Deadline)),
             None => attempts.await,
         }
+    }
+
+    /// Try immediate admission against the limits shared with [`Self::send`].
+    ///
+    /// An unavailable request returns without waiting for admission or spending
+    /// quota. An admitted request calls the transport once and returns the full
+    /// response or transport error. This accepts non-cloneable requests and
+    /// bypasses the response policy, retry settings, and `total_timeout`.
+    /// Configure a transport/request timeout or wrap this future if needed.
+    pub async fn try_send_once(&self, request: reqwest::Request) -> Result<Outcome, TrySendError> {
+        let inner = &*self.inner;
+        let _sucker = inner
+            .suckers
+            .try_acquire()
+            .map_err(|_| TrySendError::AtCapacity)?;
+        inner.brain.try_turn()?;
+        inner.transport.send(request).await.map_err(TrySendError::Transport)
     }
 
     async fn send_loop(&self, request: reqwest::Request) -> Result<Outcome, Error<P::Error>> {

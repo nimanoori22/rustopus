@@ -73,7 +73,7 @@ mod transport;
 pub use arm::{Arm, ArmBuilder};
 pub use backoff::Backoff;
 pub use budget::{Budget, BudgetError};
-pub use error::{AdmissionError, Error, TransportError, TransportErrorKind};
+pub use error::{AdmissionError, Error, TransportError, TransportErrorKind, TrySendError};
 pub use outcome::Outcome;
 pub use policy::{Decision, HttpStatusError, Policy, StatusPolicy};
 pub use transport::{ReqwestTransport, Transport};

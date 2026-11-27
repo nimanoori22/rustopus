@@ -16,6 +16,11 @@ Write your API wrapper once, hand it an `Arm`, and stop re-implementing rate lim
 - **Testable.** The network sits behind a `Transport` trait, so tests can replay scripted responses without any I/O.
 - **Key-safe tracing.** Spans log host and path only, never the query string.
 
+## Version 0.3.0
+
+Adds `Arm::try_send_once` for callers that schedule and account for retries
+themselves. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
 ## Version 0.2.0
 
 Adds independently optional, exact rolling request budgets through `Budget`
@@ -38,7 +43,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release and upgrade notes.
 
 ```toml
 [dependencies]
-rustopus = "0.2"
+rustopus = "0.3"
 ```
 
 rustopus re-exports `reqwest` and `governor::Quota`. **Use the re-exported `reqwest`** in wrapper crates so your `Client`, `Request` and `Error` types are the exact same ones rustopus uses:
@@ -165,6 +170,23 @@ quota. Unrepresentable pacing or admission-timer arithmetic produces
 `AdmissionError::TimeOverflow`; the arm fails closed rather than becoming
 unlimited. Runtime time checks can fail after a definition was constructed.
 These local errors are not retried by the HTTP response policy.
+
+### Caller-managed retries
+
+`Arm::try_send_once(request).await` shares the concurrency, pacing, rolling
+budgets and existing pauses used by `send`. If admission is unavailable, it
+returns a `TrySendError` immediately without consuming quota. Time-based
+denials include a monotonic `retry_at` for the reported constraint. Check again
+when the deadline arrives or when an in-flight request releases a slot.
+
+An admitted call invokes the transport once and returns the full response,
+including non-success HTTP status, headers and body, or a transport failure.
+Rustopus skips its response policy, automatic retries and arm-wide deadline
+for this method. Set a request timeout where needed. If every HTTP dispatch
+must be counted, configure the reqwest client with
+`.retry(reqwest::retry::never())` and
+`.redirect(reqwest::redirect::Policy::none())` to disable client-level retries
+and redirects too.
 
 ### Shared pause correction
 

@@ -70,6 +70,32 @@ pub enum AdmissionError {
     TimeOverflow,
 }
 
+/// Why [`Arm::try_send_once`](crate::Arm::try_send_once) failed.
+/// A time-based denial gives the earliest retry for the reported constraint.
+/// Other admissions or pauses can change eligibility before then.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TrySendError {
+    /// All concurrent slots are occupied or reserved for queued callers.
+    #[error("no concurrency slot available")]
+    AtCapacity,
+    /// A shared response-policy pause is active.
+    #[error("arm is paused until {retry_at:?}")]
+    Paused { retry_at: tokio::time::Instant },
+    /// A configured rolling request budget has no remaining capacity.
+    #[error("rolling request budget exhausted until {retry_at:?}")]
+    BudgetExhausted { retry_at: tokio::time::Instant },
+    /// The pacing limiter has no token available.
+    #[error("pacing limit reached until {retry_at:?}")]
+    RateLimited { retry_at: tokio::time::Instant },
+    /// Local admission failed before the transport was called.
+    #[error(transparent)]
+    Admission(#[from] AdmissionError),
+    /// The admitted transport attempt failed.
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+}
+
 /// Why [`Arm::send`](crate::Arm::send) failed. `E` is the policy's own error type.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
